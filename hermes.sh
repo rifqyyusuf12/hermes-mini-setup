@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Tailscale + Hermes Agent on one Ubuntu mini PC, signed in with ChatGPT or Claude (OAuth), plus `mini-status`
-# to monitor it from home. Safe to run again. Installs no local model.
+# Tailscale + Hermes Agent + Claude Code + Ollama on one Ubuntu mini PC, all signed in with subscriptions (OAuth), plus `mini-status` to monitor it from home. Safe to run again.
 #
 # AUTO-UPDATE: every PC checks this file on main every 15 min (mini-update) and runs the new version by itself, as root.
 # So a merge to main that changes hermes.sh reaches every PC. Every night it also updates Hermes itself (stable releases).
@@ -14,7 +13,9 @@
 #   TS_AUTHKEY    Tailscale auth key. Not given: asked hidden; Enter = login link + QR.
 #   HERMES_USER   Linux user that runs Hermes, default the user who called sudo. Never root.
 #   AUTO=1        used by mini-update: ask nothing, leave the Tailscale and AI logins alone, do not restart Hermes.
-#   SKIP_LOGIN=1  do not open the ChatGPT/Claude login now (later: hermes model).
+#   OLLAMA_MODEL  local model, default by RAM: 28 GB+ qwen3:30b, less qwen3:4b. OLLAMA_MODEL=none = no Ollama.
+#                 Remembered on the PC, so auto-updates keep it.
+#   SKIP_LOGIN=1  do not open the AI login now (later: hermes model).
 set -euo pipefail
 
 G="\e[32m"; Y="\e[33m"; R="\e[31m"; B="\e[1m"; N="\e[0m"
@@ -64,6 +65,13 @@ df -h --output=used,avail,pcent / | awk 'NR==2 {print "Disk       " $1 " used, "
 echo "Tailscale  $(systemctl is-active tailscaled)   $(tailscale ip -4 2>/dev/null | head -1)"
 echo "Hermes     gateway ${gateway:-unknown}"
 echo "AI         ${provider:-not signed in (run: hermes model)}${model:+ / $model}"
+if command -v ollama >/dev/null; then
+  models=$(curl -fs -m 5 http://127.0.0.1:11434/api/tags | jq -r '[.models[]?.name] | join(", ")' 2>/dev/null)
+  echo "Ollama     $(systemctl is-active ollama)   models: ${models:-none}"
+fi
+if [ -x "$HOME/.local/bin/claude" ]; then
+  if [ -s "$HOME/.claude/.credentials.json" ]; then echo "Claude     signed in"; else echo "Claude     not signed in (run: claude auth login)"; fi
+fi
 echo "Script     $script"
 echo "Nightly    $nightly"
 EOF
@@ -176,6 +184,44 @@ EOF
   systemctl daemon-reload
 }
 
+setup_ollama() {
+  local ram disk need model conf=/etc/systemd/system/ollama.service.d/10-mini.conf saved=/etc/mini-setup/ollama-model
+  if [ -e /etc/nodeagent/identity.json ]; then warn "Professionals AI fleet PC: Ollama skipped, its RAM belongs to the fleet"; return 0; fi
+  ram=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
+  model=${OLLAMA_MODEL:-$(cat "$saved" 2>/dev/null || true)}
+  if [ -z "$model" ]; then
+    if [ "$ram" -ge 28 ]; then model=qwen3:30b; else model=qwen3:4b; fi
+  fi
+  echo "$model" > "$saved"
+  if [ "$model" = none ]; then echo "skipped (OLLAMA_MODEL=none)"; return 0; fi
+
+  # Listens on 127.0.0.1 only (Ollama has no login). Hermes refuses local models with less than 64k context;
+  # the 8-bit cache keeps that within RAM.
+  install -d "$(dirname "$conf")"
+  cat > "$conf.new" <<'EOF'
+[Service]
+Environment=OLLAMA_HOST=127.0.0.1:11434
+Environment=OLLAMA_CONTEXT_LENGTH=65536
+Environment=OLLAMA_FLASH_ATTENTION=1
+Environment=OLLAMA_KV_CACHE_TYPE=q8_0
+Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+EOF
+  if cmp -s "$conf.new" "$conf"; then rm -f "$conf.new"; need=0; else mv "$conf.new" "$conf"; need=1; fi
+  if ! command -v ollama >/dev/null; then wait_apt; curl -fsSL https://ollama.com/install.sh | sh; need=1; fi
+  if [ "$need" = 1 ]; then systemctl daemon-reload; systemctl enable ollama >/dev/null 2>&1; systemctl restart ollama; fi
+  for _ in $(seq 1 30); do curl -fs -m 2 http://127.0.0.1:11434/api/version >/dev/null && break; sleep 1; done
+
+  if curl -fs -m 10 http://127.0.0.1:11434/api/tags | jq -e --arg m "$model" 'any(.models[]?; .name == $m)' >/dev/null; then
+    echo "model ${model} is already here"; return 0
+  fi
+  case "$model" in qwen3:30b) need=25;; *) need=6;; esac
+  disk=$(df -BG --output=avail /usr | tail -1 | tr -dc 0-9)
+  if [ "$disk" -lt "$need" ]; then warn "only ${disk} GB free, ${model} needs ~${need} GB: no model downloaded"; return 0; fi
+  echo "RAM ${ram} GB: downloading ${model} (Ctrl+C is safe, run again to resume)"
+  HOME=/root ollama pull "$model" </dev/null || warn "download failed. Later: ollama pull ${model}"
+}
+
 main() {
   [ "$(id -u)" = 0 ] || die "run with sudo"
   [ -d /run/systemd/system ] || die "needs Ubuntu with systemd"
@@ -184,13 +230,15 @@ main() {
   [ -n "$HUSER" ] && id "$HUSER" >/dev/null 2>&1 || die "no normal user found: run again with HERMES_USER=<user>"
   HUID=$(id -u "$HUSER"); UHOME=$(getent passwd "$HUSER" | cut -d: -f6)
   [ "$HUID" != 0 ] || die "Hermes must not run as root: use HERMES_USER=<user>"
+  # Do not run at the same time as an auto-update (which already holds this lock itself).
+  if [ "${AUTO:-0}" != 1 ]; then exec 8> /run/mini-update.lock; flock -w 1800 8 || die "an auto-update is still running, try again later"; fi
   export DEBIAN_FRONTEND=noninteractive
-  local apt="apt-get -o DPkg::Lock::Timeout=600" name ts_ip installer hermes keyfile
+  local apt="apt-get -o DPkg::Lock::Timeout=600" name ts_ip installer hermes claude keyfile
 
-  step "1/4 Basics (Hermes runs as '${HUSER}')"
+  step "1/6 Basics (Hermes runs as '${HUSER}')"
   wait_apt
   $apt update -q >/dev/null
-  $apt install -y -q curl git jq tar ca-certificates procps psmisc libatomic1 build-essential >/dev/null
+  $apt install -y -q curl git jq tar ca-certificates procps psmisc libatomic1 build-essential zstd >/dev/null
   # A PC that goes to sleep cannot be monitored.
   systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1
   install -d -m 755 /etc/mini-setup
@@ -198,7 +246,7 @@ main() {
   install_status
   install_updater
 
-  step "2/4 Tailscale"
+  step "2/6 Tailscale"
   name=${NAME:-hermes-$(hostname -s)}
   name=$(tr '[:upper:]' '[:lower:]' <<<"$name" | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-//' | cut -c1-63 | sed 's/-$//')
   wait_apt
@@ -223,7 +271,7 @@ main() {
   fi
   ts_ip=$(tailscale ip -4 2>/dev/null | head -1 || true)
 
-  step "3/4 Hermes Agent"
+  step "3/6 Hermes Agent"
   hermes=$UHOME/.local/bin/hermes
   loginctl enable-linger "$HUSER"            # its services start at boot, without anyone logging in
   systemctl start "user@${HUID}.service"
@@ -235,21 +283,41 @@ main() {
     [ -x "$hermes" ] || die "Hermes did not install: see ${UHOME}/.hermes/logs/install.log"
   fi
 
-  step "4/4 Sign in: ChatGPT or Claude"
+  step "4/6 Choose the AI for Hermes"
   if [ "${AUTO:-0}" = 1 ]; then echo "left as is"
   elif [ "${SKIP_LOGIN:-0}" = 1 ] || ! has_tty; then warn "skipped. Later, as ${HUSER}: hermes model"
   else
     cat <<'EOF'
-In the menu pick ONE, then a model:
-  ChatGPT : "ChatGPT or Codex Subscription". Shows a link + code: open it on your phone or laptop.
-  Claude  : "Anthropic" -> OAuth. Shows a link: open it on your phone or laptop, paste the code back here.
-            Needs Claude Max WITH extra usage credits (Hermes docs); Pro does not work. Otherwise use an API key.
+In the menu pick "ChatGPT or Codex Subscription", then a model.
+It shows a link + code: open the link on your phone or laptop, sign in to ChatGPT, type the code. No API key.
+You can run it again any time: hermes model
 EOF
     as_user "$hermes" model </dev/tty || warn "not finished. Later, as ${HUSER}: hermes model"
   fi
+  # The official Claude Code, unmodified, with the owner's own Claude subscription. Hermes hands it tasks (its claude-code skill).
+  # Hermes itself does not get the Claude login.
+  step "5/6 Claude Code (Claude subscription)"
+  claude=$UHOME/.local/bin/claude
+  if [ -x "$claude" ]; then echo "already installed (updates itself)"
+  else
+    installer=$(mktemp)
+    if curl -fsSL https://claude.ai/install.sh -o "$installer"; then chmod 644 "$installer"; as_user bash "$installer" </dev/null || true; fi
+    rm -f "$installer"
+    [ -x "$claude" ] || warn "Claude Code did not install. As ${HUSER}: curl -fsSL https://claude.ai/install.sh | bash"
+  fi
+  if [ ! -x "$claude" ] || [ -s "$UHOME/.claude/.credentials.json" ]; then :
+  elif [ "${SKIP_LOGIN:-0}" = 1 ] || ! has_tty; then echo "not signed in. As ${HUSER}: claude auth login"
+  else
+    echo "Open the link on your phone or laptop, sign in to Claude, paste the code back here. (Ctrl+C = later)"
+    as_user "$claude" auth login </dev/tty || warn "not finished. Later, as ${HUSER}: claude auth login"
+  fi
+
   # After the login, so the background service starts with the chosen model.
   as_user "$hermes" gateway install --if-missing --start-now --start-on-login </dev/null || warn "background service failed. As ${HUSER}: hermes gateway install"
   [ "${AUTO:-0}" = 1 ] || as_user "$hermes" gateway restart </dev/null >/dev/null 2>&1 || true
+  step "6/6 Ollama"
+  setup_ollama
+
   systemctl enable mini-update.timer mini-update-hermes.timer >/dev/null 2>&1
   systemctl start mini-update.timer mini-update-hermes.timer
   if [ "${AUTO:-0}" = 1 ]; then echo "Auto-update done"; return 0; fi
@@ -260,7 +328,10 @@ ${B}From home (laptop in the same Tailscale account):${N}
   All PCs      : ./hermes-fleet.sh status   (from this repo)
   Live monitor : ssh -t ${HUSER}@${ts_ip} mini-status -w
   Chat         : ssh -t ${HUSER}@${ts_ip} '~/.local/bin/hermes'
-  Change login : ssh -t ${HUSER}@${ts_ip} '~/.local/bin/hermes model'
+  ChatGPT login: ssh -t ${HUSER}@${ts_ip} '~/.local/bin/hermes model'
+  Claude login : ssh -t ${HUSER}@${ts_ip} '~/.local/bin/claude auth login'
+  Claude Code  : ssh -t ${HUSER}@${ts_ip} '~/.local/bin/claude'
+  Local model  : same menu -> "Custom endpoint" -> http://localhost:11434/v1, no key, model $(cat /etc/mini-setup/ollama-model 2>/dev/null || echo none)
   Desktop app  : Hermes Desktop -> Settings -> Machines -> SSH -> ${HUSER}@${ts_ip}
 "
   if [ "$(tailscale status --json | jq '(.Self.Tags // []) | length')" = 0 ]; then
